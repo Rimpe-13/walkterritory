@@ -26,7 +26,8 @@ on:
         description: "掲載: この版以上（空欄は全員。試験は 99.0）"
       maxVersion:
         description: "掲載: この版以下（空欄は全員）"
-      id:
+      # 欄の名前を id にすると、ブラウザの画面で掲載のときにも入力を求められる
+      target:
         description: "取り下げ: お知らせの id"
       steps:
         description: "巻き戻し: 何回前の内容にするか"
@@ -52,7 +53,8 @@ jobs:
         with:
           fetch-depth: 0
       - name: 検査の仕組み自体を確かめる
-        run: python3 -m unittest discover -s tools
+        # テストの見本が確認画面に混ざらないようにする
+        run: env -u GITHUB_STEP_SUMMARY python3 -m unittest discover -s tools
       - name: 公開する内容を作って検査する
         env:
           ACTION: ${{ inputs.action }}
@@ -63,7 +65,7 @@ jobs:
           NEWS_UNTIL: ${{ inputs.until }}
           NEWS_MINVERSION: ${{ inputs.minVersion }}
           NEWS_MAXVERSION: ${{ inputs.maxVersion }}
-          NEWS_ID: ${{ inputs.id }}
+          NEWS_ID: ${{ inputs.target }}
           NEWS_STEPS: ${{ inputs.steps }}
           LIVE: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/news.json
         run: |
@@ -90,20 +92,13 @@ jobs:
             ${{ runner.temp }}/base
             ${{ runner.temp }}/live.json
 
-  approve:
-    needs: check
-    runs-on: ubuntu-latest
-    # ここで本人の承認を待つ（リポジトリの Environments で承認者を本人にする）
-    environment: news-publish
-    steps:
-      - run: echo "承認されました"
-
+  # GitHub 上の承認の関門は置かない（2026-12-24 本人の決定）。確認は実行する前にチャットで取る
   deploy:
-    needs: approve
-    # 手元からの push では approve までを飛ばすので、その場合も配信する
+    needs: check
+    # 手元からの push では check を飛ばすので、その場合も配信する
     if: >-
       !cancelled() && github.ref == 'refs/heads/main' &&
-      (needs.approve.result == 'success' || github.event_name == 'push')
+      (needs.check.result == 'success' || github.event_name == 'push')
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -117,7 +112,7 @@ jobs:
         with:
           ref: main
           fetch-depth: 0
-      - name: 承認されたお知らせを取り出す
+      - name: 検査を通ったお知らせを取り出す
         if: github.event_name == 'workflow_dispatch'
         uses: actions/download-artifact@v4
         with:
