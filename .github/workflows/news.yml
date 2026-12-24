@@ -1,0 +1,219 @@
+name: お知らせとサイトの公開
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "することを選ぶ"
+        type: choice
+        required: true
+        options: [post, withdraw, rollback]
+      title:
+        description: "掲載: 見出し（60 字まで）"
+      body:
+        description: "掲載: 本文（改行は ｜）"
+      urgent:
+        description: "掲載: 緊急（地図にも帯を出す）"
+        type: boolean
+        default: false
+      appStore:
+        description: "掲載: 「App Store を開く」を出す"
+        type: boolean
+        default: false
+      until:
+        description: "掲載: 表示の終了日（例 2027-01-07。空欄はずっと）"
+      minVersion:
+        description: "掲載: この版以上（空欄は全員。試験は 99.0）"
+      maxVersion:
+        description: "掲載: この版以下（空欄は全員）"
+      id:
+        description: "取り下げ: お知らせの id"
+      steps:
+        description: "巻き戻し: 何回前の内容にするか"
+        default: "1"
+  # 手元の publish_site.sh がサイトを更新したとき。お知らせは変えず、公開に成功したものをそのまま配る
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: news-publish
+  cancel-in-progress: false
+
+# news-published ブランチには、公開に成功して確かめた news.json だけを残す（正本・巻き戻しの履歴）
+jobs:
+  check:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: 検査の仕組み自体を確かめる
+        run: python3 -m unittest discover -s tools
+      - name: 公開する内容を作って検査する
+        env:
+          ACTION: ${{ inputs.action }}
+          NEWS_TITLE: ${{ inputs.title }}
+          NEWS_BODY: ${{ inputs.body }}
+          NEWS_URGENT: ${{ inputs.urgent }}
+          NEWS_APPSTORE: ${{ inputs.appStore }}
+          NEWS_UNTIL: ${{ inputs.until }}
+          NEWS_MINVERSION: ${{ inputs.minVersion }}
+          NEWS_MAXVERSION: ${{ inputs.maxVersion }}
+          NEWS_ID: ${{ inputs.id }}
+          NEWS_STEPS: ${{ inputs.steps }}
+          LIVE: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/news.json
+        run: |
+          # 確認画面は、いま実際に公開されている内容と比べる。取れないときは全件が出る
+          curl -fsS "$LIVE?check=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" -o "$RUNNER_TEMP/live.json" || rm -f "$RUNNER_TEMP/live.json"
+          if git rev-parse -q --verify origin/news-published >/dev/null; then
+            git rev-parse origin/news-published > "$RUNNER_TEMP/base"
+            git show origin/news-published:news.json > "$RUNNER_TEMP/current.json"
+            HISTORY=origin/news-published
+          else
+            # 初回は、いま公開中の内容を元にする。取れなければ止める
+            test -f "$RUNNER_TEMP/live.json"
+            echo none > "$RUNNER_TEMP/base"
+            cp "$RUNNER_TEMP/live.json" "$RUNNER_TEMP/current.json"
+            HISTORY=""
+          fi
+          python3 tools/news.py "$ACTION" --file "$RUNNER_TEMP/current.json" --history "$HISTORY" \
+            --live "$RUNNER_TEMP/live.json" --out "$RUNNER_TEMP/news.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: candidate
+          path: |
+            ${{ runner.temp }}/news.json
+            ${{ runner.temp }}/base
+            ${{ runner.temp }}/live.json
+
+  approve:
+    needs: check
+    runs-on: ubuntu-latest
+    # ここで本人の承認を待つ（リポジトリの Environments で承認者を本人にする）
+    environment: news-publish
+    steps:
+      - run: echo "承認されました"
+
+  deploy:
+    needs: approve
+    # 手元からの push では approve までを飛ばすので、その場合も配信する
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/main' &&
+      (needs.approve.result == 'success' || github.event_name == 'push')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: 承認されたお知らせを取り出す
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/download-artifact@v4
+        with:
+          name: candidate
+          path: ${{ runner.temp }}/candidate
+      - name: 公開するファイルだけを集める
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            # 古い実行のやり直しで、昔の内容を出さない（中身が同じに戻っていても、記録が進んでいれば止める）
+            NOW="$(git rev-parse -q --verify origin/news-published || echo none)"
+            if [ "$NOW" != "$(cat "$RUNNER_TEMP/candidate/base")" ]; then
+              echo "確認したあとに公開内容が変わりました。最初からやり直してください。"
+              exit 1
+            fi
+            cp "$RUNNER_TEMP/candidate/news.json" news.json
+          else
+            git show origin/news-published:news.json > news.json
+          fi
+          python3 tools/news.py check
+          mkdir _site
+          cp -R index.html privacy.html privacy-1-2.html join news.json _site/
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+      - id: deploy
+        uses: actions/deploy-pages@v4
+      - name: 公開先に反映されたか確かめる
+        env:
+          PAGE: ${{ steps.deploy.outputs.page_url }}
+        run: |
+          for attempt in $(seq 1 30); do
+            if curl -fsS "${PAGE%/}/news.json?check=$GITHUB_RUN_ID-$attempt" | cmp -s - _site/news.json; then
+              echo "公開先の内容が一致しました" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "公開先に反映されていません"
+          exit 1
+
+  record:
+    needs: deploy
+    if: github.event_name == 'workflow_dispatch' && !cancelled() && needs.deploy.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: candidate
+          path: ${{ runner.temp }}/candidate
+      - name: 公開できた内容を残す
+        env:
+          ACTION: ${{ inputs.action }}
+          LIVE: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/news.json
+        run: |
+          # この実行のあとに記録が進んでいたら書かない（記録だけのやり直しを防ぐ）
+          NOW="$(git rev-parse -q --verify origin/news-published || echo none)"
+          if [ "$NOW" != "$(cat "$RUNNER_TEMP/candidate/base")" ]; then
+            echo "この実行は古いので、記録しません。"
+            exit 1
+          fi
+          curl -fsS "$LIVE?record=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" | cmp - "$RUNNER_TEMP/candidate/news.json"
+          git config user.name "news-publisher"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          commit_news() {
+            git add news.json
+            if git diff --cached --quiet; then return 0; fi
+            git commit -q -m "$1"
+          }
+          # 先に正本を確定する
+          if [ "$NOW" != "none" ]; then
+            git checkout -q -B news-published origin/news-published
+          else
+            # 初回は、公開前の内容を 1 つ目に残す（初回の公開も巻き戻せるように）
+            git checkout -q --orphan news-published
+            git rm -rfq .
+            cp "$RUNNER_TEMP/candidate/live.json" news.json
+            commit_news "お知らせ: 公開前の内容"
+          fi
+          cp "$RUNNER_TEMP/candidate/news.json" news.json
+          commit_news "お知らせ: $ACTION"
+          git push -q origin HEAD:news-published
+          # main にも写す（配信方法を「main ブランチから」に戻しても、古いお知らせが出ないように）
+          for _ in 1 2 3; do
+            git fetch -q origin main
+            git checkout -q --detach FETCH_HEAD
+            cp "$RUNNER_TEMP/candidate/news.json" news.json
+            commit_news "お知らせ: $ACTION"
+            if git push -q origin HEAD:main; then exit 0; fi
+          done
+          echo "main への写しに失敗しました（公開と記録は完了しています）"
+          exit 1
